@@ -1,0 +1,15 @@
+/build/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+__pycache__/
+
+# Local tools, credentials, and device backups
+/eim_config.toml
+/.env
+/.env.*
+/secrets/
+/backups/
+*.pem
+*.key
+*.bin
