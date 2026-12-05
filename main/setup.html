@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beetle setup</title>
+<style>
+:root{color-scheme:dark;font:17px system-ui;color:#fff;background:#400c18}
+body{margin:24px auto;padding:0 16px;max-width:450px}
+section{margin:14px 0;padding:16px;background:#591527;border-radius:16px}
+h1,h2,p{margin:0 0 12px}h2{font-size:21px}
+label{display:block;margin:12px 0}
+small{display:block;color:#ffe4ec}
+input,select,button{box-sizing:border-box;width:100%;min-height:44px;margin-top:5px;padding:9px;border-radius:9px;border:1px solid #bd7085;font:inherit}
+button{background:#9cddff;color:#132838;font-weight:700;cursor:pointer}button:disabled{opacity:.6}
+.secondary{background:transparent;color:#9cddff}
+.check input{width:auto;min-height:0;margin-right:7px}
+[hidden]{display:none!important}
+[role=status]{margin-top:10px;min-height:1.4em}
+</style>
+<body>
+<h1>Beetle setup</h1>
+<section id="usbSection" hidden>
+  <button id="usbConnect">Connect over USB</button>
+  <p id="usbStatus" role="status">Plug in your beetle and choose its serial port.</p>
+</section>
+<div id="setupControls">
+<section>
+  <h2>Wi-Fi</h2>
+  <form id="wifi">
+    <label>Network
+      <select id="network"><option value="">Choose a network</option><option value="manual">Other / hidden network</option></select>
+    </label>
+    <button id="scan" class="secondary" type="button">Scan again</button>
+    <label id="manualRow" hidden>Network name<input id="manual" maxlength="32" autocapitalize="none" spellcheck="false"></label>
+    <label class="check" id="openRow" hidden><input id="open" type="checkbox">This network has no password</label>
+    <label id="passwordRow">Wi-Fi password<input id="password" type="password" maxlength="63" autocomplete="new-password"></label>
+    <small id="wifiHint">Choose a 2.4 GHz network.</small>
+    <button id="join">Connect and save Wi-Fi</button>
+  </form>
+  <p id="wifiStatus" role="status"></p>
+</section>
+<section>
+  <h2>OpenAI API key</h2>
+  <form id="keyForm">
+    <label>New API key<input id="key" type="password" maxlength="255" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
+    <small id="keyHint">The saved key is never shown here.</small>
+    <button id="saveKey">Save API key</button>
+  </form>
+  <p id="keyStatus" role="status"></p>
+</section>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const usbMode = ['127.0.0.1','localhost'].includes(location.hostname);
+let port, reader, writer, nextId = 0;
+const serialPending = new Map();
+const encoder = new TextEncoder();
+let networks = [], saved = [], joining = false, scanning = false;
+let initialSelection = true, wifiMessage = '', keyBusy = false;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function readReply(line) {
+  if (!line.startsWith('BEETLE ')) return;
+  let reply;
+  try { reply = JSON.parse(line.slice(7)); } catch { return; }
+  const pending = serialPending.get(reply.id);
+  if (!pending) return;
+  clearTimeout(pending.timeout);
+  serialPending.delete(reply.id);
+  if (reply.error) pending.reject(new Error(reply.error));
+  else pending.resolve(reply.result);
+}
+
+async function readUsb() {
+  const decoder = new TextDecoder();
+  let buffered = '';
+  try {
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buffered += decoder.decode(value, {stream:true});
+      let end;
+      while ((end = buffered.indexOf('\n')) >= 0) {
+        readReply(buffered.slice(0,end).trimEnd());
+        buffered = buffered.slice(end+1);
+      }
+      if (buffered.length > 16384) buffered = '';
+    }
+  } catch {
+    // A cable removal ends the reader.
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function usbRequest(op, data) {
+  if (!writer) return Promise.reject(new Error('Connect the beetle over USB first.'));
+  const id = ++nextId;
+  return new Promise((resolve,reject) => {
+    const timeout = setTimeout(() => {
+      serialPending.delete(id);
+      reject(new Error('No reply from the beetle. Check the cable and selected port.'));
+    }, 2500);
+    serialPending.set(id,{resolve,reject,timeout});
+    writer.write(encoder.encode('BEETLE ' + JSON.stringify({id,op,...data}) + '\n')).catch(() => {
+      clearTimeout(timeout);
+      serialPending.delete(id);
+      reject(new Error('USB disconnected.'));
+    });
+  });
+}
+
+async function disconnectUsb() {
+  const active = port;
+  port = null;
+  for (const pending of serialPending.values()) {
+    clearTimeout(pending.timeout);
+    pending.reject(new Error('USB disconnected.'));
+  }
+  serialPending.clear();
+  if (reader) { try { await reader.cancel(); } catch {} reader = null; }
+  if (writer) { try { writer.releaseLock(); } catch {} writer = null; }
+  if (active) { try { await active.close(); } catch {} }
+  $('setupControls').hidden = true;
+  $('usbConnect').textContent = 'Connect over USB';
+}
+
+async function connectUsb() {
+  const status = $('usbStatus');
+  if (port) {
+    await disconnectUsb();
+    status.textContent = 'Disconnected.';
+    return;
+  }
+  if (!navigator.serial) {
+    status.textContent = 'Open this local page in desktop Chrome or Edge to use USB.';
+    return;
+  }
+  $('usbConnect').disabled = true;
+  try {
+    port = await navigator.serial.requestPort({filters:[{usbVendorId:0x303a}]});
+    await port.open({baudRate:115200, bufferSize:8192});
+    await port.setSignals({dataTerminalReady:false, requestToSend:false});
+    reader = port.readable.getReader();
+    writer = port.writable.getWriter();
+    void readUsb();
+    await usbRequest('/status');
+    $('usbConnect').textContent = 'Disconnect USB';
+    $('setupControls').hidden = false;
+    status.textContent = 'Beetle connected over USB.';
+    initialSelection = true;
+    await poll();
+    await scan();
+  } catch (error) {
+    await disconnectUsb();
+    status.textContent = error.name === 'NotFoundError' ? 'No port selected.' : error.message;
+  } finally {
+    $('usbConnect').disabled = false;
+  }
+}
+
+async function request(path, data) {
+  if (usbMode) return usbRequest(path, data);
+  const options = data === undefined ? {cache:'no-store'} : {
+    method:'POST', headers:{'Content-Type':'application/json','X-Beetle-Setup':'1'},
+    body:JSON.stringify(data)
+  };
+  const response = await fetch(path, options);
+  if (!response.ok) throw new Error(await response.text());
+  return response.json();
+}
+function selection() {
+  const choice = $('network').value;
+  if (choice === 'manual') return {ssid:$('manual').value, open:$('open').checked};
+  return choice ? networks[Number(choice)-1] : {};
+}
+function updateForm() {
+  const item = selection();
+  const manual = $('network').value === 'manual';
+  const known = saved.includes(item.ssid);
+  $('manualRow').hidden = !manual;
+  $('openRow').hidden = !manual;
+  $('passwordRow').hidden = Boolean(item.open);
+  $('wifiHint').textContent = known && !item.open
+    ? 'Leave the password blank to reuse the saved password for this network.'
+    : item.open ? 'This network has no password.' : 'Use a 2.4 GHz network.';
+  $('join').disabled = joining || scanning || !item.ssid;
+  $('scan').disabled = joining || scanning;
+}
+function renderNetworks(list, wanted) {
+  networks = list;
+  const picker = $('network');
+  picker.replaceChildren(new Option('Choose a network', ''));
+  list.forEach((item, i) => {
+    const option = new Option(item.ssid + (saved.includes(item.ssid) ? ' · saved' : '') +
+      (item.enterprise ? ' · enterprise' : item.open ? ' · open' : ''), String(i+1));
+    option.disabled = item.enterprise;
+    picker.append(option);
+  });
+  picker.append(new Option('Other / hidden network', 'manual'));
+  const index = list.findIndex(item => item.ssid === wanted && !item.enterprise);
+  if (index >= 0) picker.value = String(index+1);
+  else if (wanted) { picker.value = 'manual'; $('manual').value = wanted; }
+  updateForm();
+}
+async function scan() {
+  if (joining || scanning) return;
+  const wanted = selection().ssid;
+  scanning = true; updateForm();
+  $('wifiStatus').textContent = 'Scanning for nearby networks…';
+  try {
+    await request('/scan', {});
+    for (let attempt = 0; attempt < 24; ++attempt) {
+      const result = await request('/networks');
+      if (!result.scanning) {
+        const list = result.networks;
+        for (const ssid of saved) if (!list.some(item => item.ssid === ssid)) list.push({ssid});
+        renderNetworks(list, wanted || (initialSelection ? saved[0] : ''));
+        initialSelection = false;
+        $('wifiStatus').textContent = result.failed ? 'Scan failed. Try again or enter the network name.' :
+          (result.networks.length ? '' : 'No networks found. Try again or enter the network name.');
+        return;
+      }
+      await sleep(350);
+    }
+    throw new Error('The scan is taking too long. Try again or enter the network name.');
+  } catch (error) {
+    $('wifiStatus').textContent = error.message;
+  } finally { scanning = false; updateForm(); }
+}
+async function poll() {
+  try {
+    const status = await request('/status');
+    saved = status.saved_networks;
+    joining = status.joining;
+    if (status.message !== wifiMessage) {
+      wifiMessage = status.message;
+      if (!scanning) $('wifiStatus').textContent = wifiMessage;
+    }
+    $('keyHint').textContent = status.key_saved
+      ? 'A key is saved. Use this form only to replace it.' : 'No key saved. You can configure Wi-Fi without one.';
+    updateForm();
+  } catch {
+    if (!scanning && !keyBusy) $('wifiStatus').textContent = usbMode
+      ? 'Check the USB cable or reconnect the beetle.' : 'Rejoin Beetle Setup if your iPhone switched networks.';
+  }
+}
+$('network').onchange = () => { $('password').value=''; $('open').checked=false; updateForm(); };
+$('manual').oninput = updateForm;
+$('open').onchange = updateForm;
+$('scan').onclick = scan;
+$('wifi').onsubmit = async event => {
+  event.preventDefault();
+  const item = selection();
+  if (!item.ssid || joining || scanning) return;
+  const password = item.open ? '' : $('password').value;
+  if (!item.open && !password && !saved.includes(item.ssid)) {
+    $('wifiStatus').textContent = 'Enter the password or choose an open network.';
+    return;
+  }
+  joining = true; updateForm();
+  $('wifiStatus').textContent = 'Testing Wi-Fi…';
+  try {
+    await request('/wifi', {ssid:item.ssid,password,open:Boolean(item.open)});
+    $('password').value = '';
+  } catch (error) {
+    joining = false; updateForm();
+    $('wifiStatus').textContent = error.message;
+  }
+};
+$('keyForm').onsubmit = async event => {
+  event.preventDefault();
+  if (keyBusy) return;
+  keyBusy = true; $('saveKey').disabled = true;
+  try {
+    await request('/api-key', {api_key:$('key').value.trim()});
+    $('key').value = '';
+    $('keyStatus').textContent = 'API key saved.';
+    await poll();
+  } catch (error) { $('keyStatus').textContent = error.message; }
+  finally { keyBusy = false; $('saveKey').disabled = false; }
+};
+if (usbMode) {
+  $('usbSection').hidden = false;
+  $('setupControls').hidden = true;
+  $('usbConnect').onclick = connectUsb;
+  navigator.serial?.addEventListener('disconnect', event => {
+    if (event.target === port) {
+      void disconnectUsb();
+      $('usbStatus').textContent = 'USB disconnected.';
+    }
+  });
+  setInterval(() => { if (port && writer) void poll(); }, 1000);
+} else {
+  (async () => { await poll(); await scan(); setInterval(poll, 1000); })();
+}
+</script>
+</body>
+</html>

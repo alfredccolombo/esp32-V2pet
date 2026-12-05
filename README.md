@@ -1,6 +1,6 @@
 # Beetle Guardian for ESP32
 
-An offline pet for the **Waveshare ESP32-S3-Touch-AMOLED-1.8 V2**. Beetle Guardian Combo idles on a dark red background. Tap to play jump, wave, run right, run left, waiting, working, review, and failed animations in order. Hold and drag to make the beetle look toward your finger. Release to return to idle. After about 60 seconds without a tap, the display goes black and animation pauses. Press and release the side BOOT button to wake the pet. Hold BOOT for about one second to blank the screen and mute the mic. The board stays powered while the screen is off. Release BOOT before resetting or powering on the board.
+An offline pet for the **Waveshare ESP32-S3-Touch-AMOLED-1.8 V2**. Beetle Guardian Combo idles on a dark red background. Tap to play jump, wave, run right, run left, waiting, working, review, and failed animations in order. Hold and drag to make the beetle look toward your finger. Release to return to idle. After about 60 seconds without a tap, the display goes black and animation pauses. Press and release the side PWR button to wake the pet. Hold PWR until the screen blanks and the mic mutes. The board stays powered while the screen is off. A short press and release of BOOT also wakes the screen while the board is running. Release BOOT before resetting or powering on the board so it boots normally.
 
 ## Build and try it
 
@@ -17,7 +17,7 @@ On a new board, verify display and touch with the [Waveshare BSP quickstart](htt
 idf.py -p COMx flash monitor
 ```
 
-Check for `Pet UI ready` in the log. Confirm that eight taps cycle through the action animations, then hold and drag around the beetle to check the looking poses. Confirm that the display goes black after inactivity and a short BOOT press wakes it.
+Check for `Pet UI ready` in the log. Confirm that eight taps cycle through the action animations, then hold and drag around the beetle to check the looking poses. Confirm that the display goes black after inactivity and a short PWR press wakes it.
 
 ## Source and graphics
 
@@ -42,10 +42,23 @@ The top-left battery icon shows the measured charge percentage when a battery is
 
 ## iPhone Wi-Fi setup
 
-1. Wake the display with BOOT if needed, then tap **Settings** in the top-right corner.
+1. Wake the display with PWR or BOOT if needed, then tap **Settings** in the top-right corner.
 2. Use the iPhone Camera to scan **1. Join Wi-Fi**. Join **Beetle Setup**, even if iOS reports that it has no Internet.
-3. Scan **2. Open setup** or open `http://192.168.4.1/` in Safari.
-4. Enter the name and password of a 2.4 GHz network. Tap **Connect and save** and wait for **Connected and saved**. The candidate network must acquire an IP address before it is saved.
+3. Once the iPhone joins, the beetle switches to the setup-page QR code. Scan it or open `http://192.168.4.1/` in Safari.
+4. Pick a scanned 2.4 GHz network or choose **Other / hidden network**. Enter its password and tap **Connect and save Wi-Fi**. Leave the password blank to reuse a saved password for that same network. Up to eight networks are remembered. A failed connection keeps the previous settings.
 5. Tap **Done** on the beetle to close the temporary setup network. It also closes after five minutes.
 
-The form has an optional OpenAI API key field for the planned direct GPT-Live connection. Enter a key only on the local setup page. Leaving it empty keeps the saved key. The key is stored in the device's local flash, which is currently unencrypted. This build provisions settings and joins Wi-Fi. It does not yet open a GPT-Live session.
+If taps land off target, tap **Calibrate touch** in Settings and then tap the center of each of the three dots. A consistent offset is saved across reboots.
+
+The separate **OpenAI API key** form replaces the key only when you enter a new key and tap **Save API key**. Wi-Fi changes leave the key alone. Saving a key does not join or change a Wi-Fi network. The key is stored in the device's local flash, which is currently unencrypted. This build provisions settings and joins Wi-Fi. It does not yet open a GPT-Live session.
+
+
+## USB setup from Windows
+
+Connect the beetle with a USB data cable and close other serial monitors. From this project folder in an activated ESP-IDF PowerShell, run:
+
+```powershell
+python tools/serve_usb_setup.py
+```
+
+Open `http://127.0.0.1:8765/` in desktop Chrome or Edge. Select **Connect over USB** and choose the Espressif USB Serial/JTAG port (COM4 on the development computer). The page talks to the device directly over Web Serial. The local server only serves the page. Leave the beetle on its home screen; phone setup is optional. Wi-Fi and API key changes use the same independent settings as iPhone setup.

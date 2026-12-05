@@ -10,11 +10,13 @@
 #include "lvgl.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "miniz.h"
+#include "nvs_flash.h"
 
 #include "battery.h"
 #include "beetle_frames.h"
 #include "microphone.h"
 #include "setup.h"
+#include "touch_calibration.h"
 
 enum {
     FRAME_BYTES = FRAME_WIDTH * FRAME_HEIGHT * 2,
@@ -22,8 +24,7 @@ enum {
     DISPLAY_SCALE = 288, // Native 192 x 208 frames displayed at 216 x 234.
     LOOK_DEADZONE = 24,
     BUTTON_POLL_MS = 20,
-    BUTTON_DEBOUNCE_MS = 40,
-    BUTTON_HOLD_MS = 900,
+    BOOT_DEBOUNCE_MS = 40,
 };
 
 extern const uint8_t sprite_start[] asm("_binary_beetle_rgb565_start");
@@ -137,9 +138,10 @@ static bool screen_asleep(void)
 
 static void sleep_screen(void)
 {
-    if (screen_asleep() || setup_is_open()) {
+    if (screen_asleep()) {
         return;
     }
+    setup_dismiss();
     looking = false;
     lv_obj_add_flag(pet_image, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(battery_indicator, LV_OBJ_FLAG_HIDDEN);
@@ -154,6 +156,7 @@ static void sleep_screen(void)
         lv_obj_add_flag(mic_meter, LV_OBJ_FLAG_HIDDEN);
         lv_timer_pause(mic_timer);
     }
+    ESP_LOGI("beetle", "Screen asleep");
 }
 
 static void wake_screen(void)
@@ -169,50 +172,50 @@ static void wake_screen(void)
         refresh_microphone(mic_timer);
     }
     play(IDLE);
+    ESP_LOGI("beetle", "Screen awake");
+}
+
+static bool boot_button_released(void)
+{
+    static bool raw_down;
+    static bool stable_down = true;
+    static bool armed;
+    static uint32_t changed_at;
+
+    bool down = gpio_get_level(GPIO_NUM_0) == 0;
+    uint32_t now = lv_tick_get();
+    if (down != raw_down) {
+        raw_down = down;
+        changed_at = now;
+    }
+    if (down == stable_down || now - changed_at < BOOT_DEBOUNCE_MS) {
+        return false;
+    }
+    stable_down = down;
+    if (down) {
+        return false;
+    }
+    bool released = armed;
+    armed = true;
+    return released;
 }
 
 static void poll_side_button(lv_timer_t *timer)
 {
     (void)timer;
-    static bool raw_pressed;
-    static bool stable_pressed;
-    static bool armed;
-    static bool hold_handled;
-    static uint32_t changed_at;
-    static uint32_t pressed_at;
-
-    bool pressed = gpio_get_level(GPIO_NUM_0) == 0;
-    uint32_t now = lv_tick_get();
-    if (pressed != raw_pressed) {
-        raw_pressed = pressed;
-        changed_at = now;
-    }
-    if (now - changed_at < BUTTON_DEBOUNCE_MS) {
-        return;
-    }
-    if (!armed) {
-        armed = !raw_pressed;
-        return;
-    }
-    if (raw_pressed != stable_pressed) {
-        stable_pressed = raw_pressed;
-        if (stable_pressed) {
-            pressed_at = changed_at;
-            hold_handled = false;
-        } else if (!hold_handled) {
-            if (changed_at - pressed_at >= BUTTON_HOLD_MS) {
-                sleep_screen();
-            } else if (screen_asleep() || setup_is_open()) {
-                wake_screen();
-            }
+    bool boot_released = boot_button_released();
+    power_button_event_t event = battery_take_power_button();
+    if (event == POWER_BUTTON_LONG) {
+        ESP_LOGI("beetle", "PWR hold");
+        sleep_screen();
+    } else if (event == POWER_BUTTON_SHORT || boot_released) {
+        ESP_LOGI("beetle", "%s wake requested", event == POWER_BUTTON_SHORT ? "PWR" : "BOOT");
+        last_touch = lv_tick_get();
+        if (screen_asleep()) {
+            wake_screen();
         }
     }
-    if (stable_pressed && !hold_handled && now - pressed_at >= BUTTON_HOLD_MS) {
-        hold_handled = true;
-        sleep_screen();
-    }
 }
-
 static void animate(lv_timer_t *timer)
 {
     (void)timer;
@@ -336,6 +339,9 @@ void app_main(void)
         };
     }
 
+    if (nvs_flash_init() == ESP_OK) {
+        touch_calibration_load();
+    }
     if (!bsp_display_start()) {
         ESP_LOGE(tag, "Display startup failed");
         return;
@@ -347,6 +353,7 @@ void app_main(void)
     }
 
     lv_obj_t *screen = lv_screen_active();
+    touch_calibration_init(bsp_display_get_input_dev());
     lv_obj_set_style_bg_color(screen, lv_color_hex(PET_BACKGROUND_RGB), 0);
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
@@ -366,9 +373,11 @@ void app_main(void)
     lv_obj_center(pet_image);
     battery_indicator = battery_create(screen);
     settings_button = lv_button_create(screen);
+    lv_obj_set_size(settings_button, 126, 52);
+    lv_obj_set_ext_click_area(settings_button, 12);
     lv_obj_set_style_bg_color(settings_button, lv_color_hex(0x9cddff), 0);
     lv_obj_set_style_text_color(settings_button, lv_color_hex(0x132838), 0);
-    lv_obj_align(settings_button, LV_ALIGN_TOP_RIGHT, -22, 18);
+    lv_obj_align(settings_button, LV_ALIGN_TOP_RIGHT, -20, 14);
     lv_obj_t *settings_label = lv_label_create(settings_button);
     lv_label_set_text_static(settings_label, "Settings");
     lv_obj_center(settings_label);
@@ -393,12 +402,12 @@ void app_main(void)
         mic_timer = lv_timer_create(refresh_microphone, 125, NULL);
         refresh_microphone(mic_timer);
     }
-    const gpio_config_t side_button = {
+    const gpio_config_t boot_input = {
         .pin_bit_mask = 1ULL << GPIO_NUM_0,
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&side_button));
+    ESP_ERROR_CHECK(gpio_config(&boot_input));
     lv_timer_create(poll_side_button, BUTTON_POLL_MS, NULL);
 
     bsp_display_unlock();

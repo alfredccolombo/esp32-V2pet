@@ -11,6 +11,11 @@ enum {
     PMIC_ADDRESS = 0x34,
     PMIC_STATUS = 0x00,
     PMIC_BATTERY_PERCENT = 0xa4,
+    PMIC_KEY_ENABLE = 0x41,
+    PMIC_KEY_STATUS = 0x49,
+    KEY_SHORT = 1 << 3,
+    KEY_LONG = 1 << 2,
+    KEY_MASK = KEY_SHORT | KEY_LONG,
     STATUS_BATTERY_PRESENT = 1 << 3,
     STATUS_USB_PRESENT = 1 << 5,
     BATTERY_UNKNOWN = -1,
@@ -19,12 +24,49 @@ enum {
 };
 
 static atomic_int battery_reading = BATTERY_UNKNOWN;
+static atomic_uint key_events;
 static lv_obj_t *fill;
 static lv_obj_t *percentage;
 
 static esp_err_t read_register(i2c_master_dev_handle_t device, uint8_t reg, uint8_t *value)
 {
     return i2c_master_transmit_receive(device, &reg, 1, value, 1, 25);
+}
+
+static esp_err_t write_register(i2c_master_dev_handle_t device, uint8_t reg, uint8_t value)
+{
+    const uint8_t bytes[] = {reg, value};
+    return i2c_master_transmit(device, bytes, sizeof(bytes), 25);
+}
+
+static bool poll_power_button(i2c_master_dev_handle_t device, bool armed)
+{
+    uint8_t status;
+    if (read_register(device, PMIC_KEY_STATUS, &status) != ESP_OK) {
+        return false;
+    }
+    unsigned keys = status & KEY_MASK;
+    // Acknowledge only the key bits. Other PMIC events belong to their own handlers.
+    if (keys && write_register(device, PMIC_KEY_STATUS, keys) != ESP_OK) {
+        return false;
+    }
+    if (armed) {
+        atomic_fetch_or(&key_events, keys);
+        return true;
+    }
+    uint8_t enabled;
+    return read_register(device, PMIC_KEY_ENABLE, &enabled) == ESP_OK &&
+           ((enabled & KEY_MASK) == KEY_MASK ||
+            write_register(device, PMIC_KEY_ENABLE, enabled | KEY_MASK) == ESP_OK);
+}
+
+power_button_event_t battery_take_power_button(void)
+{
+    unsigned keys = atomic_exchange(&key_events, 0);
+    if (keys & KEY_LONG) {
+        return POWER_BUTTON_LONG;
+    }
+    return keys & KEY_SHORT ? POWER_BUTTON_SHORT : POWER_BUTTON_NONE;
 }
 
 static void sample_battery(void *arg)
@@ -43,7 +85,16 @@ static void sample_battery(void *arg)
     }
 
     int previous = BATTERY_UNKNOWN;
+    bool key_armed = false;
+    TickType_t checked_battery = xTaskGetTickCount() - pdMS_TO_TICKS(5000);
     for (;;) {
+        key_armed = poll_power_button(device, key_armed);
+        TickType_t now = xTaskGetTickCount();
+        if (now - checked_battery < pdMS_TO_TICKS(5000)) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        checked_battery = now;
         int reading = BATTERY_UNKNOWN;
         uint8_t status;
         uint8_t charge;
@@ -65,7 +116,7 @@ static void sample_battery(void *arg)
             }
             previous = reading;
         }
-        vTaskDelay(pdMS_TO_TICKS(5000));
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
